@@ -1,0 +1,64 @@
+# Inbox Link
+
+An Orca plugin that connects Orca to an inbox app on the same computer. A job you hand off in the app becomes a new
+workspace in Orca with Claude working in it, and the app shows how it is going.
+
+You can answer Claude from the app, and open a job in Orca from there. The plugin follows only the jobs the app names.
+
+## Pair it
+
+1. Install the plugin in Orca's Settings → Plugins, and approve what it asks for.
+2. In your inbox app, open the settings of its Orca jobs, turn them on and copy the pairing key.
+3. In Orca's Settings, open this plugin and paste the key in **Pairing key**. The box empties: the key moved to encrypted
+   storage.
+
+The status bar then shows `● <app name> connected`. If it says `Not connected`, hover over it to see why, or press it to
+try again. The app must be running, on the address in the plugin's settings (`http://localhost:9253` unless you change it).
+
+You can pair more than one app: paste the key of each. The plugin talks to the one that is running at the address. To
+disconnect, press Disconnect in the app, which cancels the key, or disable the plugin.
+
+## What it can access, and why
+
+Orca shows these before you approve. The plugin runs its own code on your computer with your user account's access, as
+every Orca plugin with a worker does.
+
+| Permission | What for |
+|---|---|
+| Its own settings, secrets and storage | The address, the pairing keys (encrypted), the last 200 command ids with their results, so nothing runs twice, and the last report and Claude session id of each job it follows |
+| Read projects and workspaces | The list of projects to choose from, and the state of the jobs the app started |
+| Create workspaces | A new workspace for each job |
+| Start agents | Claude in that workspace |
+| Agent status | To know when a job is working, waiting or done |
+| Open terminals and type in them | Starting Claude in plan mode, and sending it your replies |
+| Open workspaces | "Open in Orca" in the app |
+
+## What leaves Orca
+
+- It connects only to `localhost` or `127.0.0.1`: never to another computer.
+- The app gets the names and folders of your Git projects on this computer, and reports about the jobs it started itself.
+  Your other workspaces and sessions are not reported.
+- It types into a terminal only when Orca shows, right before, that Claude is running in it. A tiny gap
+  remains: if Claude exits in the moment between that look and the typing (about 0.3 s), the text goes to the shell in
+  that terminal. The plugin then tells the app that it failed.
+- Keys, prompts and messages are never written to the plugin's log.
+
+## Development
+
+```
+orca plugin validate .
+orca plugin test .
+orca plugin types .
+npx -p typescript tsc --noEmit
+```
+
+The type check needs Orca's typings, which are Orca's own and so are not part of this repository: `orca plugin types .`
+writes them to `.orca/types/`, where `tsconfig.json` looks for them. Running the plugin, its tests and `validate` need
+none of this.
+
+`src/protocol.ts` is a copy of the app's side of the protocol. `src/fixtures.ts` shows the data of Orca's own command, which
+the plugin runs to read the state of jobs and to type.
+
+## Licence
+
+MIT: see [LICENSE](LICENSE).

@@ -1,0 +1,7 @@
+{
+  "name": "orca-plugin",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

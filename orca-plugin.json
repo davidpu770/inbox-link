@@ -1,0 +1,46 @@
+{
+  "manifestVersion": 2,
+  "id": "inbox-link",
+  "name": "Inbox Link",
+  "version": "1.0.0",
+  "description": "Connects Orca to an inbox app on this computer, so jobs you hand off there run here and report back.",
+  "engines": { "orca": ">=1.4.259" },
+  "license": "MIT",
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "commands": [{ "id": "pair", "title": "Pair with your inbox app" }],
+    "events": [{ "on": "agent.status.changed" }, { "on": "workspace.changed" }, { "on": "workspace.removed" }],
+    "statusBarItems": [{ "id": "link", "text": "Not connected", "icon": "plug", "command": "pair" }],
+    "settings": [
+      {
+        "key": "address",
+        "title": "Address",
+        "description": "Where the inbox app runs on this computer: http://localhost or http://127.0.0.1, with its port.",
+        "type": "string",
+        "default": "http://localhost:9253",
+        "maxLength": 100
+      },
+      {
+        "key": "pairingKey",
+        "title": "Pairing key",
+        "description": "Paste the key the inbox app shows. It moves to encrypted storage at once, so this box empties again.",
+        "type": "string",
+        "default": "",
+        "maxLength": 200
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "settings:own" },
+    { "kind": "secrets:own" },
+    { "kind": "storage:own" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:send" }
+  ]
+}
