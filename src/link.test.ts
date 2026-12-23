@@ -1,7 +1,7 @@
 import { afterEach, assert, describe, test } from 'orca/testing'
 import { Commands } from './commands'
 import { FakeApp, json, reply, tick, until } from './fake-app'
-import { appUrl, startLink, type LinkHandlers } from './link'
+import { appUrl, Refused, startLink, type LinkHandlers } from './link'
 import type { OrcaCommand, OrcaJobReport, OrcaResultBody } from './protocol'
 
 const URL = 'http://localhost:9253'
@@ -454,6 +454,17 @@ describe('reports', () => {
     const projects = [{ id: 'p', name: 'web', path: '/code/web' }]
     await t.link.postProjects(projects)
     assert.deepEqual(t.app.of('projects').map((c) => c.body), [{ projects }])
+  })
+
+  test('what a working job is doing goes out beside the reports; a refusal has its status', async () => {
+    const t = setup()
+    await until(() => t.app.polling === 1)
+    const a = { jobId: 'j1', line: 'running pnpm test', at: '2026-12-22T10:00:00.000Z' }
+    await t.link.postActivity([a])
+    assert.deepEqual(t.app.of('activity').map((c) => c.body), [{ activity: [a] }])
+    t.app.on.activity = () => json({}, 403)
+    const e = await t.link.postActivity([a]).then(() => null, (x) => x)
+    assert.deepEqual([e instanceof Refused, e?.status], [true, 403])
   })
 
   test('not connected: rejects, and nothing is sent', async () => {

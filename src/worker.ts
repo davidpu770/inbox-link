@@ -1,12 +1,13 @@
 import type { OrcaWorkerApi } from 'orca/worker'
+import { Activity } from './activity'
 import { Commands } from './commands'
-import { isOwn, JobTracker } from './jobs'
+import { isOwn, JobTracker, realClock } from './jobs'
 import { appUrl, retryMs, sleep, startLink, type Link, type LinkState } from './link'
 import { cliPath, orcaCli } from './orca-cli'
 import { ORCA_PROTOCOL } from './protocol'
 
 /** The manifest's version. */
-const VERSION = '1.0.0'
+const VERSION = '1.1.0'
 /** Orca has no event for a new project. */
 const PROJECTS_EVERY_MS = 60_000
 /** The secret with the pasted keys (a JSON list, newest first) whose app isn't known yet; then a key is kept under its app's id. */
@@ -43,6 +44,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!link) throw new Error('not connected')
       await link.postJobs(reports, o)
     },
+    onPosted: () => activity.flush(),
+  })
+  const activity: Activity = new Activity({
+    jobOf: (e) => tracker.jobOf(e),
+    workingSince: (jobId) => tracker.workingSince(jobId),
+    waits: (jobId) => tracker.waits(jobId),
+    post: async (a) => {
+      if (!link) throw new Error('not connected')
+      await link.postActivity(a)
+    },
+    clock: realClock,
   })
   /** The connect that counts: a newer one, or the end, aborts it. */
   let attempt: AbortController | null = null
@@ -139,6 +151,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         hello: () => ({ protocol: ORCA_PROTOCOL, pluginVersion: VERSION, orcaVersion: `plugin API ${orca.api.major}.${orca.api.minor}`, platform: process.platform }),
         onHello: async (reply, key) => {
           sentProjects = ''
+          activity.reset()
           void tracker.hello(reply) // first: from now on the link posts to this app, so the jobs must be its own
           await withKeys(() => keepKey(reply.app.id, key)).catch(() => orca.log('could not store the pairing key under its app; it still works'))
           await tryProjects()
@@ -187,11 +200,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.events.on('workspace.changed', (e) => tracker.onWorkspaceChanged(e)),
     orca.events.on('workspace.removed', (e) => tracker.onRemoved(e)),
   ]
+  // Claude waits for this answer at every tool call: it is given at once and changes nothing. What the call is of comes after.
+  // An Orca without hooks still has its jobs followed.
+  const hook = orca.hooks?.on('agent.tool.before', (e, next) => {
+    setTimeout(() => activity.onTool(e), 0)
+    return next()
+  })
   const timer = setInterval(tryProjects, PROJECTS_EVERY_MS)
   stop = async () => {
     ended = true
     clearInterval(timer)
     changes.dispose()
+    hook?.dispose()
+    activity.stop()
     for (const e of events) e.dispose()
     tracker.stop()
     commands.close()

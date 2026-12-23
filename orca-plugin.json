@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "inbox-link",
   "name": "Inbox Link",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Connects Orca to an inbox app on this computer, so jobs you hand off there run here and report back.",
   "engines": { "orca": ">=1.4.259" },
   "license": "MIT",
@@ -12,6 +12,7 @@
   "contributes": {
     "commands": [{ "id": "pair", "title": "Pair with your inbox app" }],
     "events": [{ "on": "agent.status.changed" }, { "on": "workspace.changed" }, { "on": "workspace.removed" }],
+    "hooks": [{ "event": "agent.tool.before" }],
     "statusBarItems": [{ "id": "link", "text": "Not connected", "icon": "plug", "command": "pair" }],
     "settings": [
       {
@@ -41,6 +42,7 @@
     { "kind": "workspace:create" },
     { "kind": "agent:read" },
     { "kind": "agent:launch" },
+    { "kind": "history:read" },
     { "kind": "terminal:send" }
   ]
 }

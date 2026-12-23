@@ -1,7 +1,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { afterEach, assert, beforeEach, mockHost, mountWorker, test, type MockHostOptions, type TestWorker } from 'orca/testing'
+import { afterEach, assert, beforeEach, describe, mockHost, mountWorker, test, type MockHostOptions, type TestWorker } from 'orca/testing'
 import { FakeApp, reply, tick, until } from './fake-app'
-import { idle, TERM, WORKSPACE, WORKTREE, worktree } from './fixtures'
+import { idle, TERM, working, WORKSPACE, WORKTREE, worktree } from './fixtures'
 import * as main from './worker'
 
 const KEY = 'k'.repeat(43)
@@ -18,6 +18,8 @@ let orca: OrcaWorkerApi
 let failReads = 0
 /** The same for the writes of secrets. */
 let failSecrets = 0
+/** An older Orca. */
+let noHooks = false
 /** Reads of the settings wait for it. */
 let held: Promise<void> | undefined
 /** The waits before another try; `go` ends one. */
@@ -29,6 +31,7 @@ beforeEach(() => {
   globalThis.fetch = app.fetch
   failReads = 0
   failSecrets = 0
+  noHooks = false
   held = undefined
   waits = []
   globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) => {
@@ -51,6 +54,7 @@ afterEach(async () => {
 })
 const flaky = (o: OrcaWorkerApi): OrcaWorkerApi => ({
   ...o,
+  ...(noHooks && { hooks: undefined as unknown as OrcaWorkerApi['hooks'] }),
   settings: {
     ...o.settings,
     get: (async (key: string) => {
@@ -350,4 +354,47 @@ test('follows the jobs of the app, on Orca\'s events too, and carries out its co
     await worker?.deactivate()
     await cli.end()
   }
+})
+
+describe('the tool hook only watches', () => {
+  const event = { agent: 'claude', workspaceId: WORKTREE, terminalId: TERM, tool: 'Bash', input: { command: 'pnpm test' } }
+  const unchanged = { kind: 'continue', event }
+
+  test('a call of a working job is told to the app, and goes on as it was', async () => {
+    const cli = await bundled([worktree([working])])
+    try {
+      app.keys = { [KEY]: reply({ tracked: [{ jobId: 'j1', workspaceId: WORKSPACE, terminalId: TERM }] }) }
+      app.on.activity = () => new Promise(() => undefined) // an app that hangs holds nobody up
+      const w = await boot(paired)
+      await until(() => app.of('jobs').length === 1, 5000)
+      await tick(5)
+      const asked = (await cli.asked()).length
+      const stored = JSON.stringify(w.host.data().storage)
+      assert.deepEqual(await w.hooks.fire('agent.tool.before', event), unchanged)
+      await until(() => app.of('activity').length === 1)
+      assert.deepEqual(app.of('activity')[0].body, { activity: [{ jobId: 'j1', line: 'running pnpm test', at: app.of('activity')[0].body.activity[0].at }] })
+      assert.deepEqual([(await cli.asked()).length, JSON.stringify(w.host.data().storage)], [asked, stored]) // no ps, no storage write
+      assert.deepEqual(await w.hooks.fire('agent.tool.before', { ...event, input: { command: 'pnpm build' } }), { kind: 'continue', event: { ...event, input: { command: 'pnpm build' } } })
+      assert.deepEqual([w.logs, w.refusals], [[], []])
+    } finally {
+      await cli.end()
+    }
+  })
+
+  test('an Orca without hooks still has its jobs followed', async () => {
+    noHooks = true
+    await boot(paired)
+    await until(() => app.polling > 0)
+  })
+
+  test('so does every other call: no job, no app, an odd input', async () => {
+    app.down = true
+    const w = await boot(paired)
+    for (const e of [event, { ...event, input: null }, { ...event, agent: 'codex', workspaceId: null, terminalId: undefined, input: [1] }]) {
+      const { kind, event: after } = (await w.hooks.fire('agent.tool.before', e)) as { kind: string; event: { input: unknown } }
+      assert.deepEqual([kind, after.input], ['continue', e.input])
+    }
+    await tick(5)
+    assert.deepEqual([app.of('activity').length, w.logs], [0, []])
+  })
 })

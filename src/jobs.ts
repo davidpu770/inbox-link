@@ -2,7 +2,7 @@ import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { asked, claudeIn, claudeOf, claudesIn, isOneQuestion, isWorkspace, messageOf, onlyClaude, optionsOn, prOf, questionOf, sinceOf, stateOf, workspaceId } from './agent-state'
 import { cut } from './link'
 import { NotDone, type OrcaCli, type Ps, type PsAgent, type PsWorktree } from './orca-cli'
-import type { OrcaCommand, OrcaHelloReply, OrcaJobReport, OrcaQuestion, OrcaResultBody, OrcaTracked } from './protocol'
+import type { OrcaCommand, OrcaHelloReply, OrcaJobReport, OrcaQuestion, OrcaResultBody, OrcaTracked, OrcaUsage } from './protocol'
 
 /** Events come in bursts: one look for all within this time. */
 const SETTLE_MS = 300
@@ -22,6 +22,12 @@ const GONE_MS = 10_000
 const BACK_MS = 60_000
 /** How long to look for the agent of a start that failed: it may still be on its way. */
 const FAILED_START_MS = 10_000
+/** Between two reads of what a job used: Orca answers the same for that long. */
+const USAGE_MS = 30_000
+/** The same after Orca refused. */
+const USAGE_REFUSED_MS = 10 * 60_000
+/** The most sessions Orca lists. */
+const MAX_SESSIONS = 200
 const READY_MS = 30_000
 const POLL_MS = 500
 const PLAN_MODE = 'claude --permission-mode plan'
@@ -60,6 +66,8 @@ export interface TrackerOptions {
   log(line: string): void
   /** Rejects unless the app took everything. */
   post(reports: OrcaJobReport[], o: { reconnect: boolean; adopted?: OrcaTracked[] }): Promise<void>
+  /** The app took reports. */
+  onPosted?(): void
   clock?: Clock
 }
 
@@ -71,7 +79,7 @@ export interface TrackerOptions {
  */
 interface Started { at: number; made: number; seen?: boolean; unnamed?: { prompt: string }; maybe?: { session: string; prompt: string } }
 /** What the storage has of a job. */
-interface Kept { report: OrcaJobReport | null; session: string | null; goneSince?: string }
+interface Kept { report: OrcaJobReport | null; session: string | null; goneSince?: string; usage?: OrcaUsage }
 
 interface Job extends OrcaTracked {
   /** The last one while its workspace was there, posted or not; null while nothing is known. */
@@ -80,6 +88,8 @@ interface Job extends OrcaTracked {
   goneSince: string | null
   /** The look, counted, that was the last to begin when it went: an older answer doesn't bring it back. */
   goneAt: number
+  /** The id `ps` gives its workspace, as last seen. */
+  worktreeId: string | null
   /** Claude's session as last seen: it tells the job when its terminal has another id. */
   session: string | null
   /** This plugin started it. */
@@ -92,11 +102,17 @@ interface Job extends OrcaTracked {
   backAt: number | null
   /** Since when every look shows its workspace without a Claude, while nothing else is known of the job. */
   noneSince: number | null
-  /** `report`, `session` and `goneSince` were looked up in the storage. */
+  /** What it used, as last read. */
+  usage: OrcaUsage | null
+  /** When that was asked last, when it may be again, and when the job was last seen working. */
+  usageAt: number
+  usageNext: number
+  workedAt: number
+  /** `report`, `session`, `goneSince` and `usage` were looked up in the storage. */
   recalled: boolean
 }
 
-const realClock: Clock = {
+export const realClock: Clock = {
   now: () => Date.now(),
   after: (ms, fn) => {
     const t = setTimeout(fn, ms)
@@ -187,6 +203,29 @@ export class JobTracker {
     if (of.length) void this.publish({ look: false })
   }
 
+  /** The job of an agent's tool call: by its terminal, else by its workspace, where another job may have been before. */
+  jobOf(e: { workspaceId: string | null; terminalId?: string }): string | null {
+    const jobs = [...this.jobs.values()]
+    const there = jobs.filter((j) => e.workspaceId !== null && (j.workspaceId === e.workspaceId || j.worktreeId === e.workspaceId))
+    const j = jobs.find((x) => x.terminalId !== null && x.terminalId === e.terminalId) ?? there.find((x) => x.report?.agent === 'working') ?? there[0]
+    return j?.jobId ?? null
+  }
+
+  /** Since when the app has the job as working, in ms; null when that isn't what it was told last. */
+  workingSince(jobId: string): number | null {
+    const r = this.told(jobId)
+    return r?.agent === 'working' ? Date.parse(r.since) : null
+  }
+
+  /** The app has the job as waiting for its owner. */
+  waits(jobId: string): boolean {
+    return this.told(jobId)?.agent === 'waiting'
+  }
+
+  private told(jobId: string): OrcaJobReport | null {
+    return JSON.parse(this.posted.get(jobId) ?? 'null')
+  }
+
   /** A fresh report of every job; one about which nothing is known yet is left out. Rejects when Orca can't be read. */
   refresh(): Promise<OrcaJobReport[]> {
     return this.serial(async () => {
@@ -224,7 +263,7 @@ export class JobTracker {
     // started again: another Claude, in another terminal
     if (old && start) return { ...old, ...t, session: null, start, starting: true, missingSince: null, backAt: null, goneSince: null }
     if (old) return { ...old, ...t, terminalId: old.terminalId ?? t.terminalId } // the app has the one it was started in
-    return { ...t, report: null, goneSince: null, goneAt: 0, session: null, start, starting: !!start, missingSince: null, backAt: null, noneSince: null, recalled: false }
+    return { ...t, report: null, goneSince: null, goneAt: 0, worktreeId: null, session: null, start, starting: !!start, missingSince: null, backAt: null, noneSince: null, usage: null, usageAt: -Infinity, usageNext: -Infinity, workedAt: -Infinity, recalled: false }
   }
 
   private in(e: { workspaceId: string | null; workspaceListId?: string }): Job[] {
@@ -274,6 +313,7 @@ export class JobTracker {
       if (isOld()) return
       for (const r of reports) this.posted.set(r.jobId, JSON.stringify(r))
       this.reconnect = false
+      this.o.onPosted?.()
     }).catch(() => undefined)
   }
 
@@ -303,13 +343,44 @@ export class JobTracker {
   }
 
   private reports(): OrcaJobReport[] {
-    return [...this.jobs.values()].flatMap((j) => (j.goneSince ? { jobId: j.jobId, message: null, pr: null, ...j.report, agent: 'gone' as const, live: false, since: j.goneSince, question: null } : (j.report ?? [])))
+    return [...this.jobs.values()].flatMap((j) => {
+      const r = j.goneSince ? { jobId: j.jobId, message: null, pr: null, ...j.report, agent: 'gone' as const, live: false, since: j.goneSince, question: null } : j.report
+      return r ? { ...r, ...(j.usage && { usage: j.usage }) } : []
+    })
   }
 
   private async update(ps: Ps): Promise<void> {
     const jobs = [...this.jobs.values()]
     await this.recall(jobs)
-    for (const j of jobs) await this.look(j, ps)
+    for (const j of jobs) {
+      await this.look(j, ps)
+      this.askUsage(j)
+    }
+  }
+
+  /**
+   * Asks Orca what the job used, when it is time: while it works, and until an answer that surely has its last turn.
+   * Nothing waits for the answer; it is posted when it comes.
+   */
+  private askUsage({ jobId, workspaceId, goneSince, report }: Job): void {
+    const { host } = this.o
+    const j = this.jobs.get(jobId)
+    if (!j || !report || goneSince || !host.has('agent.listSessions')) return
+    const now = this.clock.now()
+    if (report.agent === 'working') j.workedAt = now
+    if (now < j.usageNext || (j.usageAt > -Infinity && j.usageAt - j.workedAt >= USAGE_MS)) return
+    j.usageNext = now + USAGE_MS
+    // the set of jobs can be another by the time Orca answers
+    const set = (o: Partial<Job>) => Object.assign(this.jobs.get(jobId) ?? {}, o)
+    void host.call('agent.listSessions', { workspaceId, limit: MAX_SESSIONS }).then(
+      ({ sessions }) => {
+        const own = sessions.filter((s) => s.agent === 'claude')
+        const sum = (of: 'messageCount' | 'totalTokens') => own.reduce((n, s) => n + s[of], 0)
+        set({ usageAt: now, ...(own.length && { usage: { messages: sum('messageCount'), tokens: sum('totalTokens') } }) })
+        return this.publish({ look: false })
+      },
+      () => void set({ usageNext: now + USAGE_REFUSED_MS }),
+    )
   }
 
   private async look(j: Job, ps: Ps): Promise<void> {
@@ -326,6 +397,7 @@ export class JobTracker {
     if (j.goneSince || j.missingSince !== null) j.backAt = now
     j.goneSince = null
     j.missingSince = null
+    j.worktreeId = w.worktreeId
     const age = j.start ? now - j.start.made : Infinity
     const first = j.start && firstOf(j.start, claudesIn(w), age)
     const own = claudeOf(w, j) ?? first
@@ -405,6 +477,7 @@ export class JobTracker {
       const kept = (await this.o.store.get(this.key(j.jobId))) as Kept | null
       if (kept) {
         j.report ??= kept.report
+        j.usage ??= kept.usage ?? null
         if (!j.start) { // a job started again has another session, in a workspace that is there
           j.session ??= kept.session
           j.goneSince ??= kept.goneSince ?? null
@@ -419,10 +492,10 @@ export class JobTracker {
     const round = this.round
     const { store } = this.o
     const { stored } = this
-    for (const { jobId, report, session, goneSince } of [...this.jobs.values()]) {
+    for (const { jobId, report, session, goneSince, usage } of [...this.jobs.values()]) {
       if (!report && !goneSince) continue
       const key = this.key(jobId)
-      const kept: Kept = { report: report && { ...report, message: report.message && cut(report.message) }, session, ...(goneSince && { goneSince }) }
+      const kept: Kept = { report: report && { ...report, message: report.message && cut(report.message) }, session, ...(goneSince && { goneSince }), ...(usage && { usage }) }
       const text = JSON.stringify(kept)
       if (stored.get(key) !== text) await store.set(key, kept).then(() => stored.set(key, text), () => undefined) // tried again at the next look
     }

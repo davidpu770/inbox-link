@@ -24,7 +24,8 @@ class Store {
   async keys() { return [...this.data.keys()] }
 }
 
-function setup(o: { store?: Store; now?: number; results?: Record<string, unknown> } = {}) {
+/** `sessions`: what this Orca lists; without it, it can't. */
+function setup(o: { store?: Store; now?: number; results?: Record<string, unknown>; sessions?: (params: unknown) => unknown } = {}) {
   let now = o.now ?? T0 + MIN
   let timers: { at: number; fn(): void }[] = []
   const t = {
@@ -40,6 +41,8 @@ function setup(o: { store?: Store; now?: number; results?: Record<string, unknow
     typed: [] as { terminalId: string; text: string; enter: boolean }[],
     posts: [] as Posted[],
     logs: [] as string[],
+    /** How often it said that reports were posted. */
+    posted: 0,
     /** Runs before `ps` answers. */
     onPs: async () => undefined as void,
   }
@@ -65,21 +68,22 @@ function setup(o: { store?: Store; now?: number; results?: Record<string, unknow
     },
   }
   const host = mockHost({
-    capabilities: ['workspace:read', 'workspace:write', 'workspace:create', 'agent:launch', 'terminal:send'],
+    capabilities: ['workspace:read', 'workspace:write', 'workspace:create', 'agent:launch', 'terminal:send', 'history:read'],
     results: {
       'project.list': { projects: [PROJECT], truncated: false }, 'workspace.create': { workspaceId: WORKSPACE, terminalId: TERM }, 'terminal.create': { terminalId: TERM },
-      'workspace.open': { opened: true }, 'terminal.focus': { focused: true }, ...o.results,
+      'workspace.open': { opened: true }, 'terminal.focus': { focused: true }, ...(o.sessions && { 'agent.listSessions': o.sessions }), ...o.results,
     },
   })
   // the worker's own `host`: it checks each call as Orca does
   const orca = new Promise<OrcaWorkerApi>((r) => void mountWorker({ default: r }, { host }))
   const call = async (method: string, params?: unknown) => (await orca).host.call(method as 'workspace.open', params as { workspaceId: string })
   const tracker = new JobTracker({
-    host: { call, has: () => true } as unknown as OrcaWorkerApi['host'], cli, store: o.store ?? new Store(), log: (l) => t.logs.push(l),
+    host: { call, has: (method: string) => method !== 'agent.listSessions' || !!o.sessions } as unknown as OrcaWorkerApi['host'], cli, store: o.store ?? new Store(), log: (l) => t.logs.push(l),
     post: async (reports, { reconnect, adopted }) => {
       if (t.postFails) throw new Error('not connected')
       t.posts.push({ reports, reconnect, ...(adopted && { adopted }) })
     },
+    onPosted: () => void t.posted++,
     clock: {
       now: () => now,
       after: (ms, fn) => {
@@ -1331,4 +1335,157 @@ describe('open', () => {
 
 test('a command it does not know does nothing', async () => {
   assert.equal((await setup().run({ kind: 'dance' })).ok, false)
+})
+
+describe('which job a tool call is of', () => {
+  const calls = { byTerminal: { workspaceId: null, terminalId: TERM }, byWorkspace: { workspaceId: WORKTREE }, byListId: { workspaceId: WORKSPACE }, otherTerminal: { workspaceId: WORKTREE, terminalId: 'term_9' } }
+
+  test('by its terminal, else by its workspace, by both its ids', async () => {
+    const t = setup()
+    await t.follow(working)
+    for (const [how, e] of Object.entries(calls)) assert.equal(t.tracker.jobOf(e), 'j1', how)
+    for (const e of [{ workspaceId: null }, { workspaceId: 'repo-1::/other' }, { workspaceId: null, terminalId: 'term_9' }]) assert.equal(t.tracker.jobOf(e), null)
+  })
+
+  test('of two jobs in one workspace, the one of that terminal, else the one that works', async () => {
+    const t = setup()
+    t.ps = ps(worktree([agent({ address: 'term_1', orcaSessionId: 's1' }), { ...working, address: 'term_2', orcaSessionId: 's2' }]))
+    await t.hello([job({ terminalId: 'term_1' }), job({ jobId: 'j2', terminalId: 'term_2' })])
+    assert.deepEqual([t.tracker.jobOf({ workspaceId: WORKTREE, terminalId: 'term_1' }), t.tracker.jobOf({ workspaceId: WORKTREE })], ['j1', 'j2'])
+  })
+
+  test('since when the app has it as working: only once the report is posted', async () => {
+    const t = setup()
+    assert.equal(t.tracker.workingSince('j1'), null)
+    t.postFails = true
+    t.ps = ps(worktree([working]))
+    await t.hello()
+    assert.equal(t.tracker.workingSince('j1'), null)
+    t.postFails = false
+    await t.pass(MIN)
+    assert.deepEqual([t.tracker.workingSince('j1'), t.tracker.waits('j1')], [T0, false])
+    t.ps = ps(worktree([asking]))
+    await t.pass(MIN)
+    assert.deepEqual([t.tracker.workingSince('j1'), t.tracker.waits('j1')], [null, true])
+    t.ps = ps(worktree([idle]))
+    await t.pass(MIN)
+    assert.equal(t.tracker.workingSince('j1'), null)
+  })
+
+  test('says when reports were posted, and not when they were not', async () => {
+    const t = setup()
+    t.postFails = true
+    await t.hello()
+    assert.equal(t.posted, 0)
+    t.postFails = false
+    await t.pass(MIN)
+    assert.equal(t.posted, 1)
+  })
+})
+
+describe('what a job used', () => {
+  const session = (messageCount: number, totalTokens: number, o: object = {}) => ({
+    sessionId: `s${messageCount}`, agent: 'claude', title: 'Private words', workspaceId: WORKSPACE, hostId: 'local', branch: null, createdAt: null, updatedAt: T0, messageCount, totalTokens, running: false, ...o,
+  })
+  const listed = (...sessions: object[]) => ({ sessions, truncated: false })
+  const usageOf = (t: ReturnType<typeof setup>) => t.posts.at(-1)!.reports[0].usage
+  const reads = (t: ReturnType<typeof setup>) => t.host.callsOf('agent.listSessions').length
+  /** Lets what was asked arrive and be posted. */
+  const settle = async () => { for (let i = 0; i < 5; i++) await tick() }
+
+  test('the sum of the Claude sessions of its workspace, and nothing else of them', async () => {
+    const t = setup({ sessions: () => listed(session(40, 1_000_000), session(2, 200_000), session(9, 9, { agent: 'codex' })) })
+    await t.follow(working)
+    await settle()
+    assert.deepEqual(usageOf(t), { messages: 42, tokens: 1_200_000 })
+    assert.deepEqual(t.host.callsOf('agent.listSessions'), [{ workspaceId: WORKSPACE, limit: 200 }])
+    assert.equal(JSON.stringify(t.posts).includes('Private'), false)
+    assert.deepEqual(t.host.refusals, [])
+  })
+
+  test('is read at most every 30 s while it works', async () => {
+    let n = 0
+    const t = setup({ sessions: () => listed(session(++n, n)) })
+    await t.follow(working)
+    await settle()
+    for (let i = 0; i < 9; i++) {
+      t.tracker.onEvent(event({ state: 'done' }))
+      await t.pass(3000)
+    }
+    assert.equal(reads(t), 1)
+    await t.pass(MIN)
+    await settle()
+    assert.equal(reads(t), 2)
+    assert.deepEqual(usageOf(t), { messages: 2, tokens: 2 })
+  })
+
+  test('is read again after it stopped working, until Orca surely counted its last turn, and then no more', async () => {
+    const t = setup({ sessions: () => listed(session(1, 1)) })
+    await t.follow(working)
+    await settle()
+    t.ps = ps(worktree([idle]))
+    await t.pass(MIN)
+    await settle()
+    await t.pass(10 * MIN)
+    await settle()
+    assert.equal(reads(t), 2)
+  })
+
+  test('of a job that isn\'t working is read once', async () => {
+    const t = setup({ sessions: () => listed(session(1, 1)) })
+    await t.follow(idle)
+    await settle()
+    await t.pass(10 * MIN)
+    await settle()
+    assert.deepEqual([reads(t), usageOf(t)], [1, { messages: 1, tokens: 1 }])
+  })
+
+  test('nothing from an Orca that can\'t list sessions, or a workspace without any', async () => {
+    const old = setup()
+    await old.follow(working)
+    await settle()
+    const none = setup({ sessions: () => listed() })
+    await none.follow(working)
+    await settle()
+    for (const t of [old, none]) assert.deepEqual([t.posts.length, 'usage' in t.posts[0].reports[0]], [1, false])
+    assert.equal(reads(old), 0)
+  })
+
+  test('when Orca refuses, that job is asked about again only after 10 minutes', async () => {
+    const t = setup({ sessions: () => { throw hostError('action_failed', 'no workspace has this id') } })
+    await t.follow(working)
+    await settle()
+    for (let i = 0; i < 9; i++) await t.pass(MIN)
+    assert.equal(reads(t), 1)
+    await t.pass(2 * MIN)
+    await settle()
+    assert.equal(reads(t), 2)
+  })
+
+  test('a slow answer holds no report up, and is posted without another look', async () => {
+    let answer: (v: unknown) => void = () => undefined
+    const t = setup({ sessions: () => new Promise((r) => (answer = r)) })
+    await t.follow(working)
+    t.ps = ps(worktree([idle]))
+    await t.pass(MIN)
+    assert.deepEqual([t.posts.at(-1)!.reports[0].agent, usageOf(t)], ['idle', undefined])
+    t.cli = []
+    answer(listed(session(3, 4)))
+    await settle()
+    assert.deepEqual([usageOf(t), t.posts.at(-1)!.reports[0].agent, t.cli], [{ messages: 3, tokens: 4 }, 'idle', []])
+  })
+
+  test('is kept over a restart of the plugin, and told of a job whose workspace is gone', async () => {
+    const store = new Store()
+    const before = setup({ store, sessions: () => listed(session(3, 4)) })
+    await before.follow(working)
+    await settle()
+    const t = setup({ store }) // it can't list them any more
+    t.ps = ps(worktree([working]))
+    await t.hello()
+    assert.deepEqual(usageOf(t), { messages: 3, tokens: 4 })
+    t.tracker.onRemoved({ workspaceId: WORKTREE, workspaceListId: WORKSPACE, kind: 'worktree', path: '/x' })
+    await settle()
+    assert.deepEqual([t.posts.at(-1)!.reports[0].agent, usageOf(t)], ['gone', { messages: 3, tokens: 4 }])
+  })
 })

@@ -1,5 +1,5 @@
 import type { Commands } from './commands'
-import { ORCA_PROTOCOL, type OrcaCommand, type OrcaHello, type OrcaHelloReply, type OrcaJobReport, type OrcaProjectInfo, type OrcaQuestion, type OrcaResultBody, type OrcaTracked } from './protocol'
+import { ORCA_PROTOCOL, type OrcaActivity, type OrcaCommand, type OrcaHello, type OrcaHelloReply, type OrcaJobReport, type OrcaProjectInfo, type OrcaQuestion, type OrcaResultBody, type OrcaTracked } from './protocol'
 
 /** How long the app may hold a poll. */
 const POLL_S = 25
@@ -41,12 +41,22 @@ export interface LinkOptions {
   wait?(ms: number, signal: AbortSignal): Promise<void>
 }
 
-/** Both posts reject unless the app took everything. */
+/** The app answered a post with an error. */
+export class Refused extends Error {
+  readonly status: number
+  constructor(status: number) {
+    super(`the app answered ${status}`)
+    this.status = status
+  }
+}
+
+/** Every post rejects unless the app took everything. */
 export interface Link {
   stop(): void
   /** `reconnect`: catches up on what was missed. `adopted`: the jobs found of those the hello offered; the app takes it once, also when empty. */
   postJobs(reports: OrcaJobReport[], o: { reconnect: boolean; adopted?: OrcaTracked[] }): Promise<void>
   postProjects(projects: OrcaProjectInfo[]): Promise<void>
+  postActivity(activity: OrcaActivity[]): Promise<void>
 }
 
 /** How long to wait after `failures` failed tries before this one. */
@@ -80,7 +90,7 @@ export function startLink(o: LinkOptions): Link {
     if (!key) throw new Error('not connected')
     const r = await request('POST', path, key, body)
     await r.body?.cancel()
-    if (!r.ok) throw new Error(`the app answered ${r.status}`)
+    if (!r.ok) throw new Refused(r.status)
   }
 
   const show = (s: LinkState) => {
@@ -171,6 +181,7 @@ export function startLink(o: LinkOptions): Link {
       return sent
     },
     postProjects: (projects) => post('projects', token, { projects }),
+    postActivity: (activity) => post('activity', token, { activity }),
   }
 }
 
@@ -180,7 +191,7 @@ export function cut(text: string, max = MESSAGE_CHARS): string {
   const last = text.charCodeAt(max - 1)
   return text.slice(0, last >= 0xd800 && last < 0xdc00 ? max - 1 : max)
 }
-const short = (text: string, max: number) => (text.length <= max ? text : `${cut(text, max - 1)}…`)
+export const short = (text: string, max: number) => (text.length <= max ? text : `${cut(text, max - 1)}…`)
 /** Its options keep their places: one is answered by its number. */
 const shortQuestion = (q: OrcaQuestion): OrcaQuestion => ({ id: q.id, text: short(q.text, QUESTION_CHARS), options: q.options.slice(0, MAX_OPTIONS).map((o) => short(o, OPTION_CHARS)) })
 

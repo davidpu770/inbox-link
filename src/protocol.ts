@@ -9,8 +9,12 @@ export type OrcaAgentState = 'working' | 'waiting' | 'idle' | 'stopped' | 'gone'
 export interface OrcaPr { number: number; url: string; state: 'open' | 'merged' | 'closed'; checks: 'passed' | 'failed' | 'running' | 'none'; draft?: true }
 /** options [] = answer only in Orca. */
 export interface OrcaQuestion { id: string; text: string; options: string[] }
+/** Orca's own count over the Claude sessions of the job's worktree. Not a cost. */
+export interface OrcaUsage { messages: number; tokens: number }
 /** live = Claude is running in the job's terminal. noAgent: the worktree has no Claude, not even an ended one, and the plugin never saw one there. */
-export interface OrcaJobReport { jobId: string; agent: OrcaAgentState; live: boolean; since: string; message: string | null; question: OrcaQuestion | null; pr: OrcaPr | null; noAgent?: true }
+export interface OrcaJobReport { jobId: string; agent: OrcaAgentState; live: boolean; since: string; message: string | null; question: OrcaQuestion | null; pr: OrcaPr | null; noAgent?: true; usage?: OrcaUsage }
+/** What the agent of a working job is doing, for `POST activity`. `at`: when that tool call was about to run. */
+export interface OrcaActivity { jobId: string; line: string; at: string }
 
 export const ORCA_PROTOCOL = 1;
 export interface OrcaHello { protocol: number; pluginVersion: string; orcaVersion: string; platform: string }
