@@ -18,6 +18,8 @@ const START_MS = 10 * 60_000
 const ASKED_CHARS = 100
 /** A workspace missing in two looks at least this far apart is gone. */
 const GONE_MS = 10_000
+/** A worktree with an agent that changed state more recently than this is still in use. */
+const QUIET_MS = 24 * 60 * 60_000
 /** How long the agent of a workspace that shows, for the first time or again, may take to show too. */
 const BACK_MS = 60_000
 /** How long to look for the agent of a start that failed: it may still be on its way. */
@@ -247,6 +249,7 @@ export class JobTracker {
         case 'reply': return await this.reply(c)
         case 'answer': return await this.answer(c)
         case 'open': return await this.open(c.jobId)
+        case 'remove': return await this.remove(c)
         default: return fail('failed', "This version of the plugin doesn't know this command")
       }
     } catch (e) {
@@ -568,6 +571,29 @@ export class JobTracker {
     }
   }
 
+  /** Removes the worktree of a job, which needn't be followed: the app is done with a merged one. */
+  private async remove(c: Extract<OrcaCommand, { kind: 'remove' }>): Promise<OrcaResultBody> {
+    const look = async () => {
+      const ps = await this.o.cli.ps()
+      const w = ps.worktrees.find((x) => isWorkspace(x, c.workspaceId))
+      if (!w && ps.truncated) throw new NotDone("Orca didn't list every workspace")
+      return w
+    }
+    let w = await look()
+    if (!w) {
+      await this.wait(GONE_MS)
+      w = await look()
+    }
+    const gone = () => fail('not-found', "The workspace isn't in Orca any more")
+    if (!w) return gone()
+    if (c.onlyIdle && !isAtRest(w, c.onlyIdle.pr, this.clock.now())) return fail('busy', 'The worktree is still in use')
+    const removed = await this.o.cli.remove(w.worktreeId, c.force)
+    if (removed === 'ok') return { ok: true }
+    if (removed === 'gone') return gone() // between the look and the removal
+    if (removed === 'dirty') return fail('dirty', 'The worktree has uncommitted or untracked files')
+    return fail('failed', removed.refused)
+  }
+
   private async resume(c: Extract<OrcaCommand, { kind: 'resume' }>): Promise<OrcaResultBody> {
     if (!this.o.cli.fits(c.prompt)) return fail('failed', TOO_LONG)
     const at = this.clock.now()
@@ -721,5 +747,16 @@ const isNamed = (w: PsWorktree, name: string) => {
 }
 const lastPart = (w: PsWorktree) => w.path.split(/[\\/]/).filter(Boolean).at(-1)
 
+/**
+ * Its pull request `pr` is merged, and nobody is at work there: any agent counts, not only the job's or a Claude.
+ * A terminal Orca can't tell about, and an agent whose time is unknown, count as at work.
+ */
+function isAtRest(w: PsWorktree, pr: number, now: number): boolean {
+  const linked = prOf(w.linkedPR, null)
+  if (linked?.number !== pr || linked.state !== 'merged' || w.unverifiableTerminalCount) return false
+  // not `sinceOf`: the row can change long after its main agent did
+  const old = (at: number) => Number.isFinite(at) && now - at >= QUIET_MS
+  return w.agents.every(({ state, stateStartedAt, mainAgent: main }) => state === 'done' && old(stateStartedAt) && (!main || (main.state === 'done' && old(main.stateStartedAt))))
+}
 const iso = (ms: number) => new Date(ms).toISOString()
 const fail = (code: Failure['code'], error: string, where?: Place): Failure => ({ ok: false, code, error, ...where })

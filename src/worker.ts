@@ -7,7 +7,7 @@ import { cliPath, orcaCli } from './orca-cli'
 import { ORCA_PROTOCOL } from './protocol'
 
 /** The manifest's version. */
-const VERSION = '1.1.0'
+const VERSION = '1.2.0'
 /** Orca has no event for a new project. */
 const PROJECTS_EVERY_MS = 60_000
 /** The secret with the pasted keys (a JSON list, newest first) whose app isn't known yet; then a key is kept under its app's id. */

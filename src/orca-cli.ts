@@ -1,6 +1,15 @@
 import { execFile } from 'node:child_process'
 
 const TIMEOUT_MS = 20_000
+/** Removing stops the worktree's terminals and deletes its files. */
+const REMOVE_TIMEOUT_MS = 120_000
+/** Orca's words for unsaved files; it adds to them for submodules. */
+const UNSAVED = 'Worktree has uncommitted or untracked changes'
+/**
+ * Unsaved files as Orca really answers them: `git status --porcelain` after the path, its first line trimmed. So one
+ * letter and one space is a trimmed line; not A, as an English sentence can start so.
+ */
+const UNSAVED_ENTRY = /^(\?\?|[MTADRCU]{2}|[MTADRCU] |[MTDRC]) /
 const MAX_OUTPUT = 64 * 1024 * 1024
 const PS_LIMIT = 500
 /** Windows takes 32,767 characters for a whole command line; the rest is for the path and the other arguments. The app cuts its prompts to fit (HANDOFF_TYPED_MAX). */
@@ -75,18 +84,20 @@ export interface OrcaCli {
   send(terminalId: string, text: string, enter: boolean): Promise<Sent>
   /** The lines the terminal draws now, [] when Orca can't tell. Rejects with NotDone. */
   screen(terminalId: string): Promise<string[]>
+  /** Removes the worktree, and its branch when Orca proves it merged. 'dirty': it has unsaved files and `force` is off. 'gone': Orca doesn't have it any more. Rejects with NotDone when the command didn't start, else it may have removed it. */
+  remove(worktreeId: string, force: boolean): Promise<'ok' | 'dirty' | 'gone' | { refused: string }>
 }
 
-export type Exec = (file: string, args: string[]) => Promise<{ stdout: string; error: (Error & { code?: unknown; syscall?: string }) | null }>
+export type Exec = (file: string, args: string[], timeoutMs?: number) => Promise<{ stdout: string; error: (Error & { code?: unknown; syscall?: string }) | null }>
 
 /** The `orca` command inside the running app: it isn't on a worker's PATH. */
 export const cliPath = (resourcesPath: string, platform: string): string => resourcesPath + (platform === 'win32' ? CLI.win32 : CLI.other)
 
 /** No shell: each argument arrives as it is. */
-const run: Exec = (file, args) =>
+export const run: Exec = (file, args, timeoutMs = TIMEOUT_MS) =>
   new Promise((resolve, reject) => {
     try {
-      execFile(file, args, { shell: false, timeout: TIMEOUT_MS, maxBuffer: MAX_OUTPUT, windowsHide: true }, (error, stdout) => resolve({ stdout, error }))
+      execFile(file, args, { shell: false, timeout: timeoutMs, maxBuffer: MAX_OUTPUT, windowsHide: true }, (error, stdout) => resolve({ stdout, error }))
     } catch {
       reject(new NotDone("Orca's command can't take this text")) // such as one with a NUL
     }
@@ -97,8 +108,8 @@ const quotedLength = (text: string) => text.length + (text.match(/["\\]/g)?.leng
 
 export function orcaCli(file: string, exec: Exec = run, platform: string = process.platform): OrcaCli {
   /** The result, or the error Orca answered with. The thrown errors never hold a text that was sent. */
-  const call = async (args: string[]): Promise<{ result?: any; error?: { code?: string; data?: { effectsApplied?: boolean } } }> => {
-    const { stdout, error } = await exec(file, args)
+  const call = async (args: string[], timeoutMs?: number): Promise<{ result?: any; error?: { code?: string; message?: string; data?: { effectsApplied?: boolean } } }> => {
+    const { stdout, error } = await exec(file, args, timeoutMs)
     if (error?.syscall?.startsWith('spawn')) throw new NotDone("Orca's command didn't start")
     try {
       const r = JSON.parse(stdout)
@@ -134,6 +145,24 @@ export function orcaCli(file: string, exec: Exec = run, platform: string = proce
       const { terminal } = await read(['terminal', 'read', '--terminal', terminalId, '--screen', '--json'])
       const drawn = terminal?.source === undefined || terminal.source === 'screen'
       return drawn && Array.isArray(terminal?.tail) ? terminal.tail : []
+    },
+    async remove(worktreeId, force) {
+      // never --run-hooks: the repo's own script would run
+      const { result, error } = await call(['worktree', 'rm', '--worktree', `id:${worktreeId}`, '--delete-branch', ...(force ? ['--force'] : []), '--json'], REMOVE_TIMEOUT_MS)
+      if (error) {
+        if (error.code === 'selector_not_found') return 'gone'
+        const message = String(error.message ?? error.code)
+        // the path can hold '. ' too, so it is cut by the id's own; else up to the first one
+        const own = `Failed to delete worktree at ${worktreeId.slice(worktreeId.indexOf('::') + 2)}. `
+        const detail = message.startsWith(own) ? message.slice(own.length) : message.replace(/^Failed to delete worktree at .*?\. /, '')
+        const unsaved = message.includes(UNSAVED) || (detail !== message && UNSAVED_ENTRY.test(detail))
+        if (!unsaved) return { refused: detail.split('\n')[0] }
+        // forced already: 'dirty' would have the app offer to force again
+        return force ? { refused: 'Orca refused, naming uncommitted or untracked files' } : 'dirty'
+      }
+      // removing: Orca answers first when the caller is inside the worktree
+      if (result.removed === true || result.removing === true) return 'ok'
+      throw new Error("Orca didn't say whether it removed the worktree")
     },
   }
 }

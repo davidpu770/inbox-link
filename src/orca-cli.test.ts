@@ -1,6 +1,6 @@
 import { afterEach, assert, describe, test } from 'orca/testing'
-import { asking, FRUIT_SCREEN, TERM, worktree } from './fixtures'
-import { cliPath, NotDone, orcaCli, type Exec } from './orca-cli'
+import { asking, FRUIT_SCREEN, TERM, worktree, WORKTREE } from './fixtures'
+import { cliPath, NotDone, orcaCli, run, type Exec } from './orca-cli'
 
 const answer = (result: object) => JSON.stringify({ id: 'x', ok: true, result })
 const refusal = (code: string, data?: object) => ({ stdout: JSON.stringify({ id: 'x', ok: false, error: { code, message: code, ...(data && { data }) } }), error: Object.assign(new Error('exit 1'), { code: 1 }) })
@@ -96,6 +96,79 @@ describe('send', () => {
   })
 })
 
+describe('remove', () => {
+  const removed = (result: object) => setup({ stdout: answer(result), error: null })
+  const refused = (message: string) => setup({ stdout: JSON.stringify({ id: 'x', ok: false, error: { code: 'runtime_error', message } }), error: Object.assign(new Error('exit 1'), { code: 1 }) })
+  const args = (...force: string[]) => ['worktree', 'rm', '--worktree', `id:${WORKTREE}`, '--delete-branch', ...force, '--json']
+
+  test('deletes the branch too, and forces only when asked', async () => {
+    const { cli, calls } = removed({ removed: true })
+    await cli.remove(WORKTREE, false)
+    await cli.remove(WORKTREE, true)
+    assert.deepEqual(calls, [args(), args('--force')])
+  })
+
+  test('gives Orca two minutes', async () => {
+    const timeouts: (number | undefined)[] = []
+    await orcaCli('/x/orca', async (_file, _args, timeoutMs) => (timeouts.push(timeoutMs), { stdout: answer({ removed: true }), error: null })).remove(WORKTREE, false)
+    assert.deepEqual(timeouts, [120_000])
+  })
+
+  test('removed, and still removing, are both ok', async () => {
+    for (const result of [{ removed: true }, { removed: false, removing: true }]) assert.equal(await removed(result).cli.remove(WORKTREE, false), 'ok')
+  })
+
+  /** As Orca words a failed removal. */
+  const failed = (detail: string, path = '/code/web/ai-fix-login-abc123') => refused(`Failed to delete worktree at ${path}. ${detail}`)
+
+  test("unsaved files: git's list of them after the path", async () => {
+    // Orca trims the whole answer, so the first line can lack its leading space
+    for (const list of ['?? unsaved.txt', 'M README.md', 'M  README.md', 'M  README.md\n?? "a b.txt"\n?? ש.txt', 'D README.md', 'AM x', 'R  a -> b', 'MM x', 'UU x', 'A  x', 'T x', 'R x', 'C x']) {
+      assert.equal(await failed(list).cli.remove(WORKTREE, false), 'dirty', list)
+    }
+  })
+
+  test('unsaved files in a folder with a dot and a space in its name', async () => {
+    const path = '/code/my. web/v1.2 fix'
+    assert.equal(await failed('?? unsaved.txt', path).cli.remove(`repo-1::${path}`, false), 'dirty')
+  })
+
+  test('unsaved files, in the sentence Orca uses for submodules', async () => {
+    const dirty = 'Worktree has uncommitted or untracked changes, including in submodules.'
+    for (const r of [refused(dirty), refused(`Removal refused: ${dirty}`), failed(dirty)]) assert.equal(await r.cli.remove(WORKTREE, false), 'dirty')
+  })
+
+  test('another refusal: its first line, without the path', async () => {
+    const locked = 'Worktree is locked by Git. Run git worktree unlock <worktree-path> from its repository, then retry deletion.'
+    assert.deepEqual(await failed(locked).cli.remove(WORKTREE, false), { refused: locked })
+    // a path Orca writes another way than the id does
+    assert.deepEqual(await failed(locked, 'C:\\code\\web').cli.remove(WORKTREE, false), { refused: locked })
+    assert.deepEqual(await failed("A worktree can't be removed now").cli.remove(WORKTREE, false), { refused: "A worktree can't be removed now" })
+    assert.deepEqual(await refused('Terminals are still running\nStop them first.').cli.remove(WORKTREE, false), { refused: 'Terminals are still running' })
+    // a list of files only counts after the path
+    assert.deepEqual(await refused('M README.md').cli.remove(WORKTREE, false), { refused: 'M README.md' })
+  })
+
+  test("forced, and Orca still names unsaved files: not 'dirty', as there is nothing left to force", async () => {
+    const refusal = { refused: 'Orca refused, naming uncommitted or untracked files' }
+    for (const r of [failed('?? unsaved.txt'), refused('Worktree has uncommitted or untracked changes')]) assert.deepEqual(await r.cli.remove(WORKTREE, true), refusal)
+    assert.deepEqual(await failed('Worktree is locked by Git.').cli.remove(WORKTREE, true), { refused: 'Worktree is locked by Git.' })
+  })
+
+  test('the worktree went meanwhile', async () => {
+    for (const force of [false, true]) assert.equal(await setup(refusal('selector_not_found', {})).cli.remove(WORKTREE, force), 'gone')
+  })
+
+  test('no answer: it may have been removed', async () => {
+    for (const r of [{ stdout: '', error: new Error('killed') }, { stdout: 'hello', error: null }]) await rejects(setup(r).cli.remove(WORKTREE, false), false)
+    for (const result of [{}, { removed: false }]) await rejects(removed(result).cli.remove(WORKTREE, false), false)
+  })
+
+  test('the command did not start: nothing was done', async () => {
+    await rejects(setup({ stdout: '', error: Object.assign(new Error('spawn /x/orca ENOENT'), { code: 'ENOENT', syscall: 'spawn /x/orca' }) }).cli.remove(WORKTREE, false), true)
+  })
+})
+
 describe('the real process', () => {
   const load = (name: string) => import(name as string)
   let dir = ''
@@ -122,6 +195,14 @@ describe('the real process', () => {
   test('reads the reason of a failed run from its output', async () => {
     const file = await script(`console.log(JSON.stringify({ ok: false, error: { code: 'agent_prompt_blocked', message: 'x' } })); process.exitCode = 1`)
     assert.equal(await orcaCli(file).send(TERM, 'x', true), 'blocked')
+  })
+
+  test('a run is stopped after the time it is given', async () => {
+    const file = await script(`setTimeout(() => {}, 10_000)`)
+    const started = Date.now()
+    const { error } = await run(file, [], 200)
+    assert.ok(error)
+    assert.ok(Date.now() - started < 5_000)
   })
 
   test('a text or a path that can not be run is not done', async () => {

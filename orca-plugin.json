@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "inbox-link",
   "name": "Inbox Link",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Connects Orca to an inbox app on this computer, so jobs you hand off there run here and report back.",
   "engines": { "orca": ">=1.4.259" },
   "license": "MIT",

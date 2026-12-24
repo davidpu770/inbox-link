@@ -26,11 +26,12 @@ export type OrcaCommand =
   | { id: string; kind: 'reply'; jobId: string; text: string; since: string }
   | { id: string; kind: 'answer'; jobId: string; questionId: string; option: number } // 1-based
   | { id: string; kind: 'open'; jobId: string }
+  | { id: string; kind: 'remove'; jobId: string; workspaceId: string; force: boolean; onlyIdle: { pr: number } | null } // deletes the worktree
   | { id: string; kind: 'track'; tracked: OrcaTracked[] }; // the full set
 type WithoutId<C> = C extends unknown ? Omit<C, 'id'> : never; // member by member
 export type OrcaCommandBody = WithoutId<OrcaCommand>;
 export type OrcaResultBody =
   | { ok: true; workspaceId?: string; terminalId?: string | null; worktree?: string }
-  | { ok: false; code: 'stale' | 'blocked' | 'not-found' | 'failed'; error: string; workspaceId?: string; worktree?: string };
+  | { ok: false; code: 'stale' | 'blocked' | 'not-found' | 'failed' | 'dirty' | 'busy'; error: string; workspaceId?: string; worktree?: string };
 export interface OrcaProjectInfo { id: string; name: string; path: string }
 // protocol:end

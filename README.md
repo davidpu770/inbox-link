@@ -5,6 +5,9 @@ workspace in Orca with Claude working in it, and the app shows how it is going.
 
 You can answer Claude from the app, and open a job in Orca from there. The plugin follows only the jobs the app names.
 
+Since 1.2.0 the app can also have the worktree of a finished job removed. The plugin removes one only when the app asks,
+never on its own.
+
 ## Pair it
 
 1. Install the plugin in Orca's Settings → Plugins, and approve what it asks for.
@@ -39,6 +42,19 @@ every Orca plugin with a worker does.
 | The list of past agent sessions | How many messages and tokens a job used. It asks only for the workspaces of the jobs it follows, and keeps nothing but the two sums |
 | Open terminals and type in them | Starting Claude in plan mode, and sending it your replies |
 | Open workspaces | "Open in Orca" in the app |
+
+It also runs Orca's own command, to read the state of jobs, to type, and to remove a job's worktree.
+
+## Removing a worktree
+
+Only when the app asks, the plugin removes the worktree of a job, and its branch when Orca can tell that it was merged.
+
+- A worktree with uncommitted or untracked files stays, unless the app asks to delete it anyway.
+- Files that Git ignores, such as `.env`, don't count as unsaved: they are deleted with the worktree.
+- When the app asks to remove it only if it is idle, its linked pull request must be the merged one the app names.
+- It then also stays while an agent in it works or waits or changed its state in the last 24 hours, and while Orca can't
+  tell about one of its terminals.
+- The repository's own scripts for removing a worktree are not run.
 
 ## What leaves Orca
 

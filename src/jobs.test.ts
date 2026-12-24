@@ -38,6 +38,10 @@ function setup(o: { store?: Store; now?: number; results?: Record<string, unknow
     cli: [] as string[],
     /** The longest text the command takes. */
     fits: Infinity,
+    /** What `remove` answers; an Error fails it. */
+    removal: 'ok' as Awaited<ReturnType<OrcaCli['remove']>> | Error,
+    /** What `remove` was called with: the worktree and `force`. */
+    removed: [] as [string, boolean][],
     typed: [] as { terminalId: string; text: string; enter: boolean }[],
     posts: [] as Posted[],
     logs: [] as string[],
@@ -65,6 +69,12 @@ function setup(o: { store?: Store; now?: number; results?: Record<string, unknow
       t.typed.push({ terminalId, text, enter })
       if (t.sent instanceof Error) throw t.sent
       return t.sent
+    },
+    async remove(worktreeId, force) {
+      t.cli.push('remove')
+      t.removed.push([worktreeId, force])
+      if (t.removal instanceof Error) throw t.removal
+      return t.removal
     },
   }
   const host = mockHost({
@@ -1487,5 +1497,139 @@ describe('what a job used', () => {
     t.tracker.onRemoved({ workspaceId: WORKTREE, workspaceListId: WORKSPACE, kind: 'worktree', path: '/x' })
     await settle()
     assert.deepEqual([t.posts.at(-1)!.reports[0].agent, usageOf(t)], ['gone', { messages: 3, tokens: 4 }])
+  })
+})
+
+describe('removing a worktree', () => {
+  const HOUR = 60 * MIN
+  const NOW = T0 + 25 * HOUR
+  const rm = (o: object = {}) => ({ kind: 'remove', workspaceId: WORKSPACE, force: false, onlyIdle: null, ...o })
+  const merged = { ...pr('merged'), number: 4 }
+  const idleOnly = rm({ onlyIdle: { pr: 4 } })
+  const without = { worktrees: [], truncated: false }
+  const cut = { worktrees: [], truncated: true }
+
+  test('of a job that is not followed, by the id `ps` gives it, forced only when asked', async () => {
+    for (const force of [false, true]) {
+      const t = setup()
+      assert.deepEqual(await t.run(rm({ force })), { ok: true })
+      assert.deepEqual([t.removed, t.cli], [[[WORKTREE, force]], ['ps', 'remove']])
+    }
+  })
+
+  test('missing in two looks, the second one GONE_MS later: not found', async () => {
+    const t = setup()
+    t.ps = without
+    const result = t.run(rm())
+    await t.pass(9999)
+    assert.deepEqual(t.cli, ['ps'])
+    await t.pass(1)
+    assert.deepEqual(await result, { ok: false, code: 'not-found', error: "The workspace isn't in Orca any more" })
+    assert.deepEqual(t.cli, ['ps', 'ps'])
+  })
+
+  /** The command, when `ps` answers `first` and then `second`. */
+  const twoLooks = async (first: Ps, second: Ps, command = rm()) => {
+    const t = setup({ now: NOW })
+    t.ps = first
+    t.onPs = async () => void (t.ps = second)
+    const result = t.run(command)
+    await t.pass(10_000)
+    return { result: await result, removed: t.removed }
+  }
+
+  test('there again in the second look: removed, after the same checks', async () => {
+    const back = (agents: PsAgent[]) => ps(worktree(agents, { linkedPR: merged }))
+    assert.deepEqual(await twoLooks(without, back([idle])), { result: { ok: true }, removed: [[WORKTREE, false]] })
+    const busy = await twoLooks(without, back([working]), idleOnly)
+    assert.deepEqual([busy.result.ok || busy.result.code, busy.removed], ['busy', []])
+  })
+
+  test('a look that is cut short and misses it says nothing', async () => {
+    const error = { ok: false, code: 'failed', error: "Orca didn't list every workspace" }
+    for (const [first, second] of [[cut, without], [without, cut]]) assert.deepEqual(await twoLooks(first, second), { result: error, removed: [] })
+  })
+
+  test('a look that fails removes nothing', async () => {
+    const t = setup()
+    t.ps = new NotDone("Orca didn't answer")
+    assert.deepEqual(await t.run(rm()), { ok: false, code: 'failed', error: "Orca didn't answer" })
+    assert.deepEqual(t.removed, [])
+  })
+
+  const run = async (agents: PsAgent[], linkedPR: PsWorktree['linkedPR'], command = idleOnly) => {
+    const t = setup({ now: NOW })
+    t.ps = ps(worktree(agents, { linkedPR }))
+    const result = await t.run(command)
+    return [result.ok || result.code, t.removed.length]
+  }
+  /** An agent that is as `a`, since so long ago. */
+  const since = (ms: number, a = idle): PsAgent => ({ ...a, stateStartedAt: NOW - ms, mainAgent: { ...a.mainAgent!, stateStartedAt: NOW - ms } })
+
+  test('only when idle: its PR merged, and every agent at rest for a day, or none there', async () => {
+    for (const agents of [[idle], [since(24 * HOUR)], [failed], []]) assert.deepEqual(await run(agents, merged), [true, 1])
+  })
+
+  test('only when idle: else it is busy, and stays', async () => {
+    const codex = { ...working, agentType: 'codex', address: 'term_0002' }
+    for (const [name, agents, linkedPR] of [
+      ['a working agent', [working], merged],
+      ['a waiting one', [asking], merged],
+      ['a second agent, not Claude, that works', [idle, codex], merged],
+      ['one that works for over a day', [since(25 * HOUR, working)], merged],
+      ['one at rest for 23 h', [since(23 * HOUR)], merged],
+      ['one whose time is unknown', [{ ...idle, stateStartedAt: undefined as unknown as number, mainAgent: undefined }], merged],
+      ['another PR', [idle], { ...merged, number: 5 }],
+      ['a PR that is not merged', [idle], { ...pr('open'), number: 4 }],
+      ['a PR Orca has not fetched', [idle], { number: 4, state: 'unknown' }],
+      ['no PR', [idle], null],
+    ] as const) assert.deepEqual(await run([...agents], linkedPR), ['busy', 0], name)
+  })
+
+  /** An idle agent whose row and main agent are as they are for so long. */
+  const times = (row: number | null, main: number | null): PsAgent => ({
+    ...idle, stateStartedAt: (row === null ? null : NOW - row) as number, mainAgent: { state: 'done', stateStartedAt: (main === null ? null : NOW - main) as number },
+  })
+
+  test('only when idle: the row and its main agent both at rest for a day', async () => {
+    for (const [name, agent] of [
+      ['a row that changed 1 h ago', times(HOUR, 30 * HOUR)],
+      ['a main agent that changed 1 h ago', times(30 * HOUR, HOUR)],
+      ['a main agent that is not done', { ...since(30 * HOUR), mainAgent: { state: 'working', stateStartedAt: NOW - 30 * HOUR } }],
+      ['no time of the row', times(null, 30 * HOUR)],
+      ['no time of the main agent', times(30 * HOUR, null)],
+    ] as const) assert.deepEqual(await run([agent], merged), ['busy', 0], name)
+    assert.deepEqual(await run([{ ...since(30 * HOUR), mainAgent: undefined }], merged), [true, 1])
+  })
+
+  test('only when idle: not while there are terminals Orca can not tell about', async () => {
+    for (const [unverifiableTerminalCount, expected] of [[1, ['busy', 0]], [0, [true, 1]]] as const) {
+      const t = setup({ now: NOW })
+      t.ps = ps(worktree([], { linkedPR: merged, unverifiableTerminalCount }))
+      const result = await t.run(idleOnly)
+      assert.deepEqual([result.ok || result.code, t.removed.length], expected)
+    }
+  })
+
+  test('without onlyIdle, also with an agent at work', async () => {
+    assert.deepEqual(await run([working], null, rm()), [true, 1])
+  })
+
+  test('what Orca says is passed on', async () => {
+    const t = setup()
+    t.removal = 'dirty'
+    assert.deepEqual(await t.run(rm()), { ok: false, code: 'dirty', error: 'The worktree has uncommitted or untracked files' })
+    t.removal = 'gone'
+    assert.deepEqual(await t.run(rm()), { ok: false, code: 'not-found', error: "The workspace isn't in Orca any more" })
+    t.removal = { refused: 'x' }
+    assert.deepEqual(await t.run(rm()), { ok: false, code: 'failed', error: 'x' })
+    t.removal = new NotDone("Orca's command didn't start")
+    assert.deepEqual(await t.run(rm()), { ok: false, code: 'failed', error: "Orca's command didn't start" })
+  })
+
+  test('no answer when it may or may not have been removed', async () => {
+    const t = setup()
+    t.removal = new Error('timed out')
+    await assert.rejects(t.run(rm()), /timed out/)
   })
 })
